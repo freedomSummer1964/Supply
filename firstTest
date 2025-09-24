@@ -1,0 +1,355 @@
+import os
+import warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+from sklearn.preprocessing import StandardScaler, RobustScaler
+from sklearn.impute import SimpleImputer
+from sklearn.feature_selection import VarianceThreshold
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+import joblib
+import lightgbm as lgb
+from lightgbm import early_stopping, log_evaluation
+# import xgboost as xgb
+from typing import List
+
+RND = 42
+np.random.seed(RND)
+
+# ========== 配置 ==========
+INPUT_CSV = "E:/pipe/algorithms/supply/supply_data.csv"   # 请把数据保存为 data.csv
+OUT_DIR = "models_out"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# 需要保留的列（除了 target 和禁止特征，其它都作为候选特征）
+TARGET_COL = "供需缺口"
+DROP_COLS = ["甲醇产量", "基准需求量"]    # 严格不使用
+ID_COLS = ["省份", "年份"]
+
+# 用于构造滞后/增长率的候选数值列（会自动检查是否存在）
+CAND_LAG_COLS = [
+    "交通运输业增加值", "批发零售业增加值", "住宿餐饮业增加值",
+    "全国甲醇总产量", "交通运输业增长弹性系数", "住宿餐饮业增长弹性系数",
+    "批发零售业初始值","住宿餐饮业初始值","交通运输业初始值",
+    "产量系数","交通运输业需求","甲醇燃料需求","工业消费需求",
+    "GDP增长率"
+]
+
+# hyperparams
+LGB_PARAMS = {
+    "objective": "regression",
+    "metric": "rmse",
+    "verbosity": -1,
+    "boosting_type": "gbdt",
+    "seed": RND,
+    "learning_rate": 0.05,
+    "num_leaves": 31,
+    # "n_estimators": 1000,
+    # "early_stopping_rounds": 50,
+}
+XGB_PARAMS = {
+    "objective": "reg:squarederror",
+    "seed": RND,
+    "learning_rate": 0.05,
+    "n_estimators": 1000,
+    "max_depth": 6,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "verbosity": 0,
+}
+
+# ========== 辅助函数 ==========
+def safe_log1p(s: pd.Series, eps=1e-6):
+    # 对可能为负或零的数据做偏移再取 log1p
+    min_v = s.min()
+    if pd.isna(min_v):
+        return s
+    shift = 0.0
+    if min_v <= 0:
+        shift = abs(min_v) + eps
+    return np.log1p(s + shift)
+
+def make_lag_features(df: pd.DataFrame, cols: List[str], lags: List[int] = [1,2]):
+    """
+    给定按年份已经排序的 df（单个省份子集），对指定列构造滞后特征（按年份顺序）。
+    返回新的 dataframe（不修改原始 df）。
+    """
+    out = df.copy()
+    for c in cols:
+        if c not in df.columns:
+            continue
+        for lag in lags:
+            out[f"{c}_lag{lag}"] = out[c].shift(lag)
+    return out
+
+def make_growth_features(df: pd.DataFrame, cols: List[str]):
+    """
+    构造同比或增长率特征： (x_t - x_{t-1}) / (abs(x_{t-1}) + eps)
+    """
+    out = df.copy()
+    eps = 1e-6
+    for c in cols:
+        if c not in df.columns:
+            continue
+        out[f"{c}_diff"] = out[c] - out[c].shift(1)
+        out[f"{c}_gyr"] = out[f"{c}_diff"] / (out[c].shift(1).abs() + eps)
+    return out
+
+def evaluate(y_true, y_pred):
+    rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+    mae = mean_absolute_error(y_true, y_pred)
+    return {"rmse": rmse, "mae": mae}
+
+def encode_categoricals(train, valid, test, cat_feats):
+    if len(cat_feats) == 0:
+        # 没有类别特征，返回空 df
+        return (
+            pd.DataFrame(index=train.index),
+            pd.DataFrame(index=valid.index),
+            pd.DataFrame(index=test.index),
+        )
+    else:
+        X_train_cat = pd.get_dummies(train[cat_feats].astype(str), dummy_na=True)
+        X_valid_cat = pd.get_dummies(valid[cat_feats].astype(str), dummy_na=True)
+        X_test_cat  = pd.get_dummies(test[cat_feats].astype(str), dummy_na=True)
+
+        # 对齐列
+        X_train_cat, X_valid_cat = X_train_cat.align(X_valid_cat, join="left", axis=1, fill_value=0)
+        X_train_cat, X_test_cat  = X_train_cat.align(X_test_cat, join="left", axis=1, fill_value=0)
+
+        return X_train_cat, X_valid_cat, X_test_cat
+
+# ========== 主流程 ==========
+def main():
+    # 1. 读取数据
+    df = pd.read_csv(INPUT_CSV, encoding="utf-8")
+    # 清洗列名空格
+    df.columns = [c.strip() for c in df.columns]
+    # 强制把年份转为 int
+    df["年份"] = df["年份"].astype(int)
+    
+    # 检查 target 存在
+    if TARGET_COL not in df.columns:
+        raise ValueError(f"找不到目标列 `{TARGET_COL}`，请检查输入 CSV 列名。")
+    
+    # 丢弃禁止使用的列（如果存在）
+    for c in DROP_COLS:
+        if c in df.columns:
+            df = df.drop(columns=[c])
+            print(f"注意：已丢弃禁止使用的列 `{c}`")
+    
+    provinces = df["省份"].unique().tolist()
+    print("发现省份：", provinces)
+    
+    # 用来汇总每个省的结果
+    results = []
+    
+    # 遍历省份逐省训练
+    for prov in provinces:
+        sub = df[df["省份"] == prov].copy()
+        sub = sub.sort_values("年份").reset_index(drop=True)
+        years = sub["年份"].tolist()
+        if len(years) < 5:
+            print(f"省份 {prov} 的年份数 < 5（实际 {len(years)}），跳过。（按规则需要至少 5 年数据）")
+            continue
+        
+        # 根据规则：前三年 train，第四年 valid，第五年 test
+        train_years = years[:3]
+        valid_year = years[3]
+        test_year = years[4]
+        print(f"\n==== 省份 {prov} 建模：train years={train_years}, valid={valid_year}, test={test_year} ====")
+        
+        # 特征构建：滞后（target 与候选列）、增长率、year/season特征等
+        sub_fe = sub.copy()
+        # 对数/偏态示例：对某些数值列尝试 log1p（不影响目标供需缺口本身）
+        numeric_cols = sub_fe.select_dtypes(include=[np.number]).columns.tolist()
+        # 不对年份与 target 做 log
+        numeric_cols = [c for c in numeric_cols if c not in ["年份", TARGET_COL]]
+        
+        # 构造滞后与增长率（仅对候选列）
+        lag_cols = [c for c in CAND_LAG_COLS if c in sub_fe.columns]
+        if len(lag_cols) > 0:
+            sub_fe = make_lag_features(sub_fe, lag_cols, lags=[1,2])
+            sub_fe = make_growth_features(sub_fe, lag_cols)
+        # 也为 target 构造滞后（模型不能使用未来信息，但滞后是合法的）
+        sub_fe = make_lag_features(sub_fe, [TARGET_COL], lags=[1,2])
+        sub_fe = make_growth_features(sub_fe, [TARGET_COL])
+        
+        # 年份特征
+        sub_fe["year"] = sub_fe["年份"]
+        sub_fe["year_since_start"] = sub_fe["year"] - sub_fe["year"].min()
+        
+        # 如果有行业系数/系数类列，也构造交叉项（示例）
+        # 交互: 交通运输系数 * 交通运输业增加值（如果都有）
+        if ("交通运输业增加值" in sub_fe.columns) and ("交通运输系数" in sub_fe.columns):
+            sub_fe["trans_value_times_coef"] = sub_fe["交通运输业增加值"] * sub_fe["交通运输系数"]
+        if ("住宿餐饮业增加值" in sub_fe.columns) and ("住宿餐饮系数" in sub_fe.columns):
+            sub_fe["accom_value_times_coef"] = sub_fe["住宿餐饮业增加值"] * sub_fe["住宿餐饮系数"]
+        if ("批发零售业增加值" in sub_fe.columns) and ("批发零售系数" in sub_fe.columns):
+            sub_fe["wholesale_value_times_coef"] = sub_fe["批发零售业增加值"] * sub_fe["批发零售系数"]
+        
+        # 选择特征列（移除 ID 列、省份、年份、目标）
+        exclude = set(ID_COLS + [TARGET_COL])
+        feature_cols = [c for c in sub_fe.columns if c not in exclude]
+        
+        # 丢弃那些全为 NaN 的特征
+        feature_cols = [c for c in feature_cols if not sub_fe[c].isna().all()]
+        
+        # 填充缺失值（基于训练集统计）
+        # 先划分训练/valid/test索引（按年份）
+        train_idx = sub_fe[sub_fe["年份"].isin(train_years)].index
+        valid_idx = sub_fe[sub_fe["年份"] == valid_year].index
+        test_idx = sub_fe[sub_fe["年份"] == test_year].index
+        
+        X_train = sub_fe.loc[train_idx, feature_cols].copy()
+        y_train = sub_fe.loc[train_idx, TARGET_COL].copy()
+        X_valid = sub_fe.loc[valid_idx, feature_cols].copy()
+        y_valid = sub_fe.loc[valid_idx, TARGET_COL].copy()
+        X_test = sub_fe.loc[test_idx, feature_cols].copy()
+        y_test = sub_fe.loc[test_idx, TARGET_COL].copy()
+        
+        # 如果训练集行数过小，跳过
+        if X_train.shape[0] < 2:
+            print(f"省份 {prov} 训练样本太少，跳过。")
+            continue
+        
+        # 数值型填充/标准化
+        num_feats = X_train.select_dtypes(include=[np.number]).columns.tolist()
+        # 简单填充：中位数
+        imp = SimpleImputer(strategy="median")
+        imp.fit(X_train[num_feats])
+        X_train_num = pd.DataFrame(imp.transform(X_train[num_feats]), columns=num_feats, index=X_train.index)
+        X_valid_num = pd.DataFrame(imp.transform(X_valid[num_feats]), columns=num_feats, index=X_valid.index)
+        X_test_num = pd.DataFrame(imp.transform(X_test[num_feats]), columns=num_feats, index=X_test.index)
+        
+        # 标准化（RobustScaler 对异常值更鲁棒）
+        scaler = RobustScaler()
+        scaler.fit(X_train_num)
+        X_train_num = pd.DataFrame(scaler.transform(X_train_num), columns=num_feats, index=X_train.index)
+        X_valid_num = pd.DataFrame(scaler.transform(X_valid_num), columns=num_feats, index=X_valid.index)
+        X_test_num = pd.DataFrame(scaler.transform(X_test_num), columns=num_feats, index=X_test.index)
+        
+        # # 类别型（如果有）做 one-hot（但大多数列是数值）
+        # cat_feats = [c for c in feature_cols if c not in num_feats]
+        # X_train_cat = pd.get_dummies(X_train[cat_feats].astype(str), dummy_na=True)
+        # X_valid_cat = pd.get_dummies(X_valid[cat_feats].astype(str), dummy_na=True)
+        # X_test_cat = pd.get_dummies(X_test[cat_feats].astype(str), dummy_na=True)
+        # # 对齐列
+        # X_train_cat, X_valid_cat = X_train_cat.align(X_valid_cat, join="left", axis=1, fill_value=0)
+        # X_train_cat, X_test_cat = X_train_cat.align(X_test_cat, join="left", axis=1, fill_value=0)
+        # X_train_cat, X_valid_cat, X_test_cat = encode_categoricals(X_train, X_valid, X_test, cat_feats)
+
+        
+        # 最终训练数据
+        # X_train_final = pd.concat([X_train_num, X_train_cat], axis=1)
+        # X_valid_final = pd.concat([X_valid_num, X_valid_cat], axis=1)
+        # X_test_final = pd.concat([X_test_num, X_test_cat], axis=1)
+        
+        # 最终训练数据
+        X_train_final = X_train_num
+        X_valid_final = X_valid_num
+        X_test_final = X_test_num
+        
+        # 低方差过滤
+        vt = VarianceThreshold(threshold=1e-5)
+        vt.fit(X_train_final)
+        keep_mask = vt.get_support()
+        keep_cols = X_train_final.columns[keep_mask]
+        X_train_final = X_train_final[keep_cols]
+        X_valid_final = X_valid_final.reindex(columns=keep_cols, fill_value=0)
+        X_test_final = X_test_final.reindex(columns=keep_cols, fill_value=0)
+        
+        # 最后检查是否有 NaN（理论上不应该）
+        assert not X_train_final.isna().any().any(), "训练集仍有 NaN"
+        
+        # ========== 模型训练：LightGBM ==========
+        
+        lgb_train = lgb.Dataset(X_train_final, label=y_train)
+        lgb_valid = lgb.Dataset(X_valid_final, label=y_valid, reference=lgb_train)
+
+        lgb_model = lgb.train(
+            {k: v for k, v in LGB_PARAMS.items() if k not in ["n_estimators", "early_stopping_rounds"]},
+            lgb_train,
+            valid_sets=[lgb_train, lgb_valid],
+            valid_names=["train", "valid"],
+            num_boost_round=1000,
+            callbacks=[
+                early_stopping(stopping_rounds=50, verbose=False),
+                log_evaluation(period=0)  # 不打印训练信息
+                ]
+            )
+        # 预测
+        pred_valid_lgb = lgb_model.predict(X_valid_final, num_iteration=lgb_model.best_iteration)
+        pred_test_lgb = lgb_model.predict(X_test_final, num_iteration=lgb_model.best_iteration)
+        eval_valid_lgb = evaluate(y_valid, pred_valid_lgb)
+        eval_test_lgb = evaluate(y_test, pred_test_lgb)
+        print(f"LightGBM valid rmse={eval_valid_lgb['rmse']:.4f} mae={eval_valid_lgb['mae']:.4f}")
+        print(f"LightGBM test  rmse={eval_test_lgb['rmse']:.4f} mae={eval_test_lgb['mae']:.4f}")
+        
+        # 保存模型与重要性
+        lgb_model_file = os.path.join(OUT_DIR, f"lgb_model_{prov.replace(' ','_')}.pkl")
+        joblib.dump(lgb_model, lgb_model_file)
+        # 特征重要性表
+        lgb_imp = pd.DataFrame({
+            "feature": X_train_final.columns,
+            "importance": lgb_model.feature_importance(importance_type="gain")
+        }).sort_values("importance", ascending=False)
+        lgb_imp.to_csv(os.path.join(OUT_DIR, f"lgb_feature_importance_{prov.replace(' ','_')}.csv"), index=False)
+        
+        # ========== 模型训练：XGBoost ==========
+        # xgb_model = xgb.XGBRegressor(**XGB_PARAMS)
+        # xgb_model.fit(
+        #     X_train_final, y_train,
+        #     eval_set=[(X_valid_final, y_valid)],
+        #     early_stopping_rounds=50,
+        #     verbose=False
+        # )
+        # pred_valid_xgb = xgb_model.predict(X_valid_final)
+        # pred_test_xgb = xgb_model.predict(X_test_final)
+        # eval_valid_xgb = evaluate(y_valid, pred_valid_xgb)
+        # eval_test_xgb = evaluate(y_test, pred_test_xgb)
+        # print(f"XGBoost valid rmse={eval_valid_xgb['rmse']:.4f} mae={eval_valid_xgb['mae']:.4f}")
+        # print(f"XGBoost test  rmse={eval_test_xgb['rmse']:.4f} mae={eval_test_xgb['mae']:.4f}")
+        
+        # xgb_model_file = os.path.join(OUT_DIR, f"xgb_model_{prov.replace(' ','_')}.pkl")
+        # joblib.dump(xgb_model, xgb_model_file)
+        # # XGB importance
+        # try:
+        #     xgb_imp = pd.DataFrame({
+        #         "feature": X_train_final.columns,
+        #         "importance": xgb_model.feature_importances_
+        #     }).sort_values("importance", ascending=False)
+        #     xgb_imp.to_csv(os.path.join(OUT_DIR, f"xgb_feature_importance_{prov.replace(' ','_')}.csv"), index=False)
+        # except Exception:
+        #     pass
+        
+        # 保存 scaler & imputer & keep_cols
+        joblib.dump({"scaler": scaler, "imputer": imp, "keep_cols": keep_cols.tolist()}, 
+                    os.path.join(OUT_DIR, f"preproc_{prov.replace(' ','_')}.pkl"))
+        
+        # 记录结果
+        results.append({
+            "province": prov,
+            "lgb_valid_rmse": eval_valid_lgb['rmse'],
+            "lgb_valid_mae": eval_valid_lgb['mae'],
+            "lgb_test_rmse": eval_test_lgb['rmse'],
+            "lgb_test_mae": eval_test_lgb['mae'],
+            # "xgb_valid_rmse": eval_valid_xgb['rmse'],
+            # "xgb_valid_mae": eval_valid_xgb['mae'],
+            # "xgb_test_rmse": eval_test_xgb['rmse'],
+            # "xgb_test_mae": eval_test_xgb['mae'],
+            "num_train": len(train_idx),
+            "num_valid": len(valid_idx),
+            "num_test": len(test_idx)
+        })
+    
+    # 汇总所有省份结果
+    results_df = pd.DataFrame(results)
+    results_df.to_csv(os.path.join(OUT_DIR, "all_provinces_results.csv"), index=False, encoding='utf-8-sig')
+    print("\n全部省份训练完成。结果已保存到目录：", OUT_DIR)
+    print(results_df)
+    
+
+if __name__ == "__main__":
+    main()
